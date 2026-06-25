@@ -1,0 +1,578 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import { Plus, X, ExternalLink, Image as ImageIcon, Trash2, Edit2, Cloud, CheckSquare, Square, MoreHorizontal, ShoppingCart } from 'lucide-react';
+
+// --- Firebase Initialization ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'wish-list-app';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  // UI States
+  const [sortOrder, setSortOrder] = useState('price_asc');
+  const [filterCategory, setFilterCategory] = useState('all');
+  const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState(null);
+  const [detailItem, setDetailItem] = useState(null);
+
+  // Form State
+  const defaultForm = {
+    name: '', category: '', store: '', brand: '', price: '',
+    photos: '', links: '', notes: '', paymentMethod: ''
+  };
+  const [formData, setFormData] = useState(defaultForm);
+
+  // --- 1. Authentication ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Authentication Error:", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      if (!currentUser) setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- 2. Data Fetching ---
+  useEffect(() => {
+    if (!user) return;
+    
+    setLoading(true);
+    const itemsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'wishlist');
+    
+    const unsubscribe = onSnapshot(itemsRef, (snapshot) => {
+      const fetchedItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setItems(fetchedItems);
+      setLoading(false);
+    }, (error) => {
+      console.error("Firestore Error:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- 3. Derived Data (Sorting & Filtering) ---
+  const categories = useMemo(() => {
+    const cats = new Set(items.map(item => item.category).filter(c => c && c.trim() !== ''));
+    return Array.from(cats);
+  }, [items]);
+
+  const filteredAndSortedItems = useMemo(() => {
+    let result = [...items];
+
+    // Filtering
+    if (filterCategory === 'purchased') {
+      result = result.filter(item => item.isPurchased);
+    } else if (filterCategory === 'unpurchased') {
+      result = result.filter(item => !item.isPurchased);
+    } else if (filterCategory !== 'all') {
+      result = result.filter(item => item.category === filterCategory);
+    }
+
+    // Sorting (Client-side to avoid complex queries requiring indexes)
+    result.sort((a, b) => {
+      const priceA = Number(a.price) || 0;
+      const priceB = Number(b.price) || 0;
+      
+      if (sortOrder === 'price_asc') return priceA - priceB;
+      if (sortOrder === 'price_desc') return priceB - priceA;
+      if (sortOrder === 'date_desc') return (b.createdAt || 0) - (a.createdAt || 0);
+      return 0;
+    });
+
+    return result;
+  }, [items, sortOrder, filterCategory]);
+
+  // --- 4. CRUD Handlers ---
+  const handleOpenForm = (item = null) => {
+    if (item) {
+      setEditingItem(item);
+      setFormData({
+        name: item.name || '',
+        category: item.category || '',
+        store: item.store || '',
+        brand: item.brand || '',
+        price: item.price || '',
+        photos: item.photos ? item.photos.join('\n') : '',
+        links: item.links ? item.links.join('\n') : '',
+        notes: item.notes || '',
+        paymentMethod: item.paymentMethod || ''
+      });
+    } else {
+      setEditingItem(null);
+      setFormData(defaultForm);
+    }
+    setIsFormModalOpen(true);
+    setDetailItem(null); // Close detail view if open
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+
+    const itemsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'wishlist');
+    
+    // Parse multiline texts into arrays
+    const parseMultiline = (text) => text.split('\n').map(s => s.trim()).filter(Boolean);
+
+    const itemData = {
+      name: formData.name,
+      category: formData.category,
+      store: formData.store,
+      brand: formData.brand,
+      price: Number(formData.price) || 0,
+      photos: parseMultiline(formData.photos),
+      links: parseMultiline(formData.links),
+      notes: formData.notes,
+      paymentMethod: formData.paymentMethod,
+      updatedAt: Date.now()
+    };
+
+    try {
+      if (editingItem) {
+        await updateDoc(doc(itemsRef, editingItem.id), itemData);
+      } else {
+        itemData.createdAt = Date.now();
+        itemData.isPurchased = false;
+        await addDoc(itemsRef, itemData);
+      }
+      setIsFormModalOpen(false);
+    } catch (err) {
+      console.error("Error saving item:", err);
+    }
+  };
+
+  const handleTogglePurchase = async (id, currentStatus) => {
+    if (!user) return;
+    const itemRef = doc(db, 'artifacts', appId, 'users', user.uid, 'wishlist', id);
+    try {
+      await updateDoc(itemRef, { isPurchased: !currentStatus });
+      // Update local detail view if it's currently open
+      if (detailItem && detailItem.id === id) {
+        setDetailItem({ ...detailItem, isPurchased: !currentStatus });
+      }
+    } catch (err) {
+      console.error("Error updating status:", err);
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!user) return;
+    const itemRef = doc(db, 'artifacts', appId, 'users', user.uid, 'wishlist', id);
+    try {
+      await deleteDoc(itemRef);
+      setDetailItem(null);
+    } catch (err) {
+      console.error("Error deleting item:", err);
+    }
+  };
+
+  const FallbackImage = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDAiIGhlaWdodD0iMTAwIj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSIjZTJlOGYwIi8+PHRleHQgeD0iNTAlIiB5PSI1MCUiIGRvbWluYW50LWJhc2VsaW5lPSJtaWRkbGUiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiM5Y2EzYWYiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjEyIj5ObyBJbWFnZTwvdGV4dD48L3N2Zz4=';
+
+  // --- Render ---
+  if (loading && !items.length) {
+    return <div className="min-h-screen flex items-center justify-center bg-gray-50 text-gray-500">読み込み中...</div>;
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50 font-sans text-gray-800">
+      
+      {/* Header */}
+      <header className="bg-white shadow-sm sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-4 py-4">
+          <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
+            
+            <div className="flex items-center gap-3 w-full sm:w-auto">
+              <button 
+                onClick={() => handleOpenForm()} 
+                className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg font-medium shadow-sm transition-colors flex items-center gap-2 whitespace-nowrap"
+              >
+                <Plus size={18} />
+                商品を追加
+              </button>
+              <h1 className="text-2xl font-bold text-gray-900 tracking-tight flex-1 text-center sm:text-left">
+                Wish List
+              </h1>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto justify-end">
+               <div className="flex items-center gap-1 text-xs text-gray-500 bg-gray-100 px-2 py-1 rounded-full">
+                <Cloud size={14} /> 同期済み
+              </div>
+              <div className="flex items-center gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
+                <span className="text-sm text-gray-500 pl-2">並び替え</span>
+                <select 
+                  value={sortOrder} 
+                  onChange={(e) => setSortOrder(e.target.value)}
+                  className="bg-white border-none text-sm rounded-md py-1 px-2 focus:ring-0 cursor-pointer"
+                >
+                  <option value="price_asc">価格の安い順</option>
+                  <option value="price_desc">価格の高い順</option>
+                  <option value="date_desc">追加日が新しい順</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
+                <span className="text-sm text-gray-500 pl-2">絞り込み</span>
+                <select 
+                  value={filterCategory} 
+                  onChange={(e) => setFilterCategory(e.target.value)}
+                  className="bg-white border-none text-sm rounded-md py-1 px-2 focus:ring-0 cursor-pointer max-w-[120px]"
+                >
+                  <option value="all">すべて</option>
+                  <option value="unpurchased">未購入のみ</option>
+                  <option value="purchased">購入済み</option>
+                  <optgroup label="分類">
+                    {categories.map(c => <option key={c} value={c}>{c}</option>)}
+                  </optgroup>
+                </select>
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </header>
+
+      {/* Main List */}
+      <main className="max-w-6xl mx-auto px-4 py-6">
+        
+        {items.length === 0 ? (
+          <div className="text-center py-20 bg-white rounded-xl shadow-sm border border-gray-100">
+            <ShoppingCart className="mx-auto h-16 w-16 text-gray-300 mb-4" />
+            <h2 className="text-xl font-medium text-gray-600">ウィッシュリストは空です</h2>
+            <p className="text-gray-400 mt-2">欲しい商品を追加してリストを作りましょう。</p>
+          </div>
+        ) : (
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse min-w-[700px]">
+                <thead>
+                  <tr className="bg-gray-50 border-b border-gray-200 text-sm text-gray-600">
+                    <th className="p-4 font-medium w-28">写真</th>
+                    <th className="p-4 font-medium">商品名・詳細</th>
+                    <th className="p-4 font-medium w-40">ブランド</th>
+                    <th className="p-4 font-medium w-32">値段</th>
+                    <th className="p-4 font-medium w-24 text-center">詳細</th>
+                    <th className="p-4 font-medium w-24 text-center">購入</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {filteredAndSortedItems.map(item => (
+                    <tr 
+                      key={item.id} 
+                      className={`transition-colors ${item.isPurchased ? 'bg-gray-50 opacity-75' : 'hover:bg-gray-50'}`}
+                    >
+                      {/* 1. 写真 */}
+                      <td className="p-4 align-top">
+                        <div className="w-20 h-20 rounded-md overflow-hidden bg-gray-100 border border-gray-200 shrink-0">
+                          {item.photos && item.photos.length > 0 ? (
+                            <img 
+                              src={item.photos[0]} 
+                              alt={item.name} 
+                              className={`w-full h-full object-cover ${item.isPurchased ? 'grayscale' : ''}`}
+                              onError={(e) => { e.target.onerror = null; e.target.src = FallbackImage; }}
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-gray-400">
+                              <ImageIcon size={24} />
+                            </div>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* 2. 商品名・分類・買う場所 */}
+                      <td className="p-4 align-top">
+                        <div className="flex flex-col gap-1">
+                          <span className={`text-lg font-bold leading-tight ${item.isPurchased ? 'line-through text-gray-500' : 'text-gray-900'}`}>
+                            {item.name || '(商品名なし)'}
+                          </span>
+                          {item.category && (
+                            <span className="inline-flex w-fit px-2 py-0.5 rounded text-xs font-medium bg-blue-50 text-blue-600 border border-blue-100 mt-1">
+                              {item.category}
+                            </span>
+                          )}
+                          {item.store && (
+                            <span className="text-sm text-gray-500 mt-1 flex items-center gap-1">
+                              <ShoppingCart size={14} /> {item.store}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* 3. ブランド */}
+                      <td className="p-4 align-top text-gray-700">
+                        {item.brand || '-'}
+                      </td>
+
+                      {/* 4. 値段 */}
+                      <td className="p-4 align-top font-semibold text-gray-900">
+                        {item.price ? `¥${item.price.toLocaleString()}` : '-'}
+                      </td>
+
+                      {/* 5. 詳細ボタン */}
+                      <td className="p-4 align-top text-center">
+                        <button 
+                          onClick={() => setDetailItem(item)}
+                          className="p-2 text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                          title="詳細を見る"
+                        >
+                          <MoreHorizontal size={20} />
+                        </button>
+                      </td>
+
+                      {/* 6. 購入チェックボックス */}
+                      <td className="p-4 align-top text-center">
+                        <button
+                          onClick={() => handleTogglePurchase(item.id, item.isPurchased)}
+                          className={`p-1 rounded-md transition-colors ${item.isPurchased ? 'text-green-500 hover:text-green-600' : 'text-gray-300 hover:text-gray-400'}`}
+                        >
+                          {item.isPurchased ? <CheckSquare size={28} /> : <Square size={28} />}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredAndSortedItems.length === 0 && (
+                    <tr>
+                      <td colSpan="6" className="p-8 text-center text-gray-500">
+                        条件に一致する商品がありません。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* --- Detail Modal --- */}
+      {detailItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            
+            <div className="flex items-center justify-between p-4 border-b border-gray-100 bg-gray-50/50">
+              <h3 className="text-xl font-bold text-gray-800 flex items-center gap-2">
+                {detailItem.isPurchased && <span className="bg-green-100 text-green-700 text-xs px-2 py-1 rounded font-bold">購入済</span>}
+                {detailItem.name || '商品詳細'}
+              </h3>
+              <button onClick={() => setDetailItem(null)} className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full">
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6">
+              
+              {/* Image Gallery */}
+              {detailItem.photos && detailItem.photos.length > 0 && (
+                <div className="mb-8">
+                  <h4 className="text-sm font-semibold text-gray-500 mb-3">写真</h4>
+                  <div className="flex gap-4 overflow-x-auto pb-4 snap-x">
+                    {detailItem.photos.map((url, idx) => (
+                      <img 
+                        key={idx} 
+                        src={url} 
+                        alt={`Photo ${idx+1}`} 
+                        className="h-48 w-auto object-cover rounded-lg shadow-sm border border-gray-200 snap-center shrink-0"
+                        onError={(e) => { e.target.onerror = null; e.target.src = FallbackImage; }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                {/* Info List */}
+                <div className="space-y-4">
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500">分類</h4>
+                    <p className="text-gray-800 mt-1">{detailItem.category || '-'}</p>
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500">ブランド</h4>
+                    <p className="text-gray-800 mt-1">{detailItem.brand || '-'}</p>
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500">買う場所 (店舗・サイト)</h4>
+                    <p className="text-gray-800 mt-1">{detailItem.store || '-'}</p>
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500">値段</h4>
+                    <p className="text-xl font-bold text-gray-900 mt-1">
+                      {detailItem.price ? `¥${detailItem.price.toLocaleString()}` : '-'}
+                    </p>
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500">決済方法</h4>
+                    <p className="text-gray-800 mt-1">{detailItem.paymentMethod || '-'}</p>
+                  </div>
+                </div>
+
+                <div className="space-y-6">
+                  {/* Links */}
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500 mb-2">リンク</h4>
+                    {detailItem.links && detailItem.links.length > 0 ? (
+                      <ul className="space-y-2">
+                        {detailItem.links.map((link, idx) => (
+                          <li key={idx}>
+                            <a href={link} target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:text-indigo-800 hover:underline flex items-start gap-1 break-all">
+                              <ExternalLink size={16} className="mt-0.5 shrink-0" /> {link}
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-gray-400 text-sm">リンクなし</p>
+                    )}
+                  </div>
+
+                  {/* Notes */}
+                  <div>
+                    <h4 className="text-sm font-semibold text-gray-500 mb-2">備考</h4>
+                    {detailItem.notes ? (
+                      <div className="bg-yellow-50 p-4 rounded-lg text-sm text-gray-800 whitespace-pre-wrap border border-yellow-100">
+                        {detailItem.notes}
+                      </div>
+                    ) : (
+                      <p className="text-gray-400 text-sm">備考なし</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 border-t border-gray-100 bg-gray-50 flex justify-between items-center">
+              <button 
+                onClick={() => {
+                  if(confirm('本当にこの商品を削除しますか？')) handleDelete(detailItem.id);
+                }}
+                className="text-red-500 hover:text-red-700 hover:bg-red-50 px-3 py-2 rounded-lg flex items-center gap-2 text-sm transition-colors"
+              >
+                <Trash2 size={16} /> 削除
+              </button>
+              
+              <div className="flex gap-2">
+                <button 
+                  onClick={() => handleTogglePurchase(detailItem.id, detailItem.isPurchased)}
+                  className={`px-4 py-2 rounded-lg flex items-center gap-2 text-sm font-medium transition-colors ${detailItem.isPurchased ? 'bg-gray-200 text-gray-700 hover:bg-gray-300' : 'bg-green-100 text-green-700 hover:bg-green-200'}`}
+                >
+                  {detailItem.isPurchased ? '未購入に戻す' : '購入済みにする'}
+                </button>
+                <button 
+                  onClick={() => handleOpenForm(detailItem)}
+                  className="bg-gray-800 text-white hover:bg-gray-900 px-4 py-2 rounded-lg flex items-center gap-2 text-sm font-medium transition-colors"
+                >
+                  <Edit2 size={16} /> 編集
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- Add/Edit Form Modal --- */}
+      {isFormModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            
+            <div className="flex items-center justify-between p-4 border-b border-gray-100 bg-gray-50/50">
+              <h3 className="text-xl font-bold text-gray-800">
+                {editingItem ? '商品を編集' : '商品を追加'}
+              </h3>
+              <button onClick={() => setIsFormModalOpen(false)} className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full">
+                <X size={20} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSave} className="flex-1 overflow-y-auto p-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                
+                <div className="col-span-1 md:col-span-2">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">商品名 <span className="text-red-500">*</span></label>
+                  <input required type="text" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" placeholder="例: MacBook Pro" />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">分類</label>
+                  <input type="text" list="categories" value={formData.category} onChange={e => setFormData({...formData, category: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="例: ガジェット、文房具" />
+                  <datalist id="categories">
+                    {categories.map(c => <option key={c} value={c} />)}
+                  </datalist>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">値段 (¥)</label>
+                  <input type="number" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="例: 150000" />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">ブランド</label>
+                  <input type="text" value={formData.brand} onChange={e => setFormData({...formData, brand: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="例: Apple" />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">買う場所 (店舗やURL)</label>
+                  <input type="text" value={formData.store} onChange={e => setFormData({...formData, store: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="例: Amazon, ヨドバシカメラ" />
+                </div>
+
+                <div className="col-span-1 md:col-span-2">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">写真URL (1行に1つのURL)</label>
+                  <textarea rows={3} value={formData.photos} onChange={e => setFormData({...formData, photos: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 font-mono text-sm" placeholder="https://example.com/image1.jpg&#10;https://example.com/image2.png" />
+                </div>
+
+                <div className="col-span-1 md:col-span-2">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">リンクURL (1行に1つのURL)</label>
+                  <textarea rows={2} value={formData.links} onChange={e => setFormData({...formData, links: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 font-mono text-sm" placeholder="https://amazon.co.jp/dp/..." />
+                </div>
+
+                <div className="col-span-1 md:col-span-2">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">備考</label>
+                  <textarea rows={3} value={formData.notes} onChange={e => setFormData({...formData, notes: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="サイズ、色、検討中の理由など" />
+                </div>
+
+                <div className="col-span-1 md:col-span-2">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">決済方法</label>
+                  <input type="text" value={formData.paymentMethod} onChange={e => setFormData({...formData, paymentMethod: e.target.value})} className="w-full p-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500" placeholder="例: クレジットカード、PayPay" />
+                </div>
+
+              </div>
+              
+              {/* Dummy submit button to capture enter key if needed */}
+              <button type="submit" className="hidden">Submit</button>
+            </form>
+
+            <div className="p-4 border-t border-gray-100 bg-gray-50 flex justify-end gap-3">
+              <button type="button" onClick={() => setIsFormModalOpen(false)} className="px-5 py-2.5 rounded-lg text-gray-600 hover:bg-gray-200 font-medium transition-colors">
+                キャンセル
+              </button>
+              <button onClick={handleSave} className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-lg font-medium shadow-sm transition-colors">
+                保存する
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
